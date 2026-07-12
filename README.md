@@ -50,7 +50,7 @@ Tested with Python 3.12, OCRmyPDF 16.x, Tesseract 5.4, Ghostscript 10.x on Windo
 ## Installation
 
 ```bash
-git clone https://github.com/<your-account>/ocrmypdf-mcp.git
+git clone https://github.com/chemysterium/ocrmypdf-mcp.git
 cd ocrmypdf-mcp
 pip install -r requirements.txt
 ```
