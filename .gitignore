@@ -1,0 +1,24 @@
+# Machine-specific configuration — contains personal paths. NEVER commit.
+config.json
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Test artifacts
+*.ocr.pdf
+.pytest_cache/
+
+# Claude Code local settings
+.claude/

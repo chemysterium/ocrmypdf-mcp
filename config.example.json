@@ -1,0 +1,12 @@
+{
+  "_comment": "Copy this file to config.json and fill in your own paths. config.json is machine-specific and should NOT be committed to version control or shared.",
+
+  "zotero_storage": "C:\\Users\\<your-username>\\Zotero\\storage",
+  "_zotero_storage_note": "Root of your Zotero 'storage' folder. Leave as an empty string to disable the ocr_zotero_attachment tool.",
+
+  "ocr_default_lang": "eng",
+  "_ocr_default_lang_note": "Tesseract language code(s), '+'-joined. Examples: 'eng', 'eng+ces', 'eng+deu'. Requires the matching Tesseract language packs to be installed.",
+
+  "tesseract_path": "",
+  "_tesseract_path_note": "Optional. Folder containing the Tesseract executable, e.g. 'C:\\Program Files\\Tesseract-OCR'. Leave empty to rely on your system PATH."
+}
