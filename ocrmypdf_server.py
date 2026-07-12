@@ -18,8 +18,8 @@ Configuration resolution (highest priority first):
          b. a file named "config.json" sitting next to this script
     3. Built-in generic defaults (language "eng"; no Zotero path)
 
-Run standalone for a sanity check:
-    python ocrmypdf_server.py --help
+Sanity check without an MCP client:
+    python -c "import ocrmypdf_server"   (imports, loads config, registers tools)
 """
 
 from __future__ import annotations
