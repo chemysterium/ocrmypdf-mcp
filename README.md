@@ -28,7 +28,9 @@ Any tool that rewrites PDFs can, in rare cases, produce a broken or degraded fil
 |---|---|---|
 | `check_needs_ocr` | Report whether a PDF already has a searchable text layer | No |
 | `ocr_pdf` | OCR a single PDF (in place, or to a new output path); supports `dry_run` | Yes |
-| `batch_ocr_folder` | OCR all PDFs under a folder, skipping ones that already have text; supports `dry_run` and `limit` | Yes |
+| `batch_ocr_folder` | Start a **background job** that OCRs all PDFs under a folder, skipping ones that already have text; supports `dry_run` and `limit` | Yes |
+| `batch_status` | Progress and per-file results of background jobs (or list all jobs) | No |
+| `cancel_batch` | Stop a running background job before its next file | No |
 | `ocr_zotero_attachment` | OCR the PDF(s) under a Zotero storage key, in place; supports `dry_run` | Yes |
 
 All tools follow the same rule: **a PDF that already has a text layer is never touched.** A PDF without one gets a text layer added while the original page images are preserved exactly (no deskew, no rotation, no recompression, no PDF/A conversion — unless you explicitly opt in via the `deskew`, `rotate`, or `optimize` parameters, which do alter the page images).
@@ -113,9 +115,20 @@ Ask Claude things like:
 
 A sensible workflow for a large Zotero library:
 
-1. `batch_ocr_folder` with `dry_run: true` → see the scope
+1. `batch_ocr_folder` with `dry_run: true`, then poll `batch_status` → see the scope
 2. `batch_ocr_folder` with `limit: 5` → verify quality on a handful of files
-3. Full run (consider doing it in chunks; OCR is CPU-intensive and a large library can take hours)
+3. Full run — start the job, then check `batch_status` occasionally (OCR is CPU-intensive; a large library can take hours)
+
+## Long runs and client timeouts
+
+MCP clients abort tool calls that take too long — **Claude Desktop's limit is about 60 seconds and is not configurable**. Even scanning a large library for text layers can exceed that, let alone OCR-ing it.
+
+`batch_ocr_folder` therefore returns immediately with a `job_id` while the work continues inside the server process. Poll `batch_status` for counters (`scanned`, `processed`, `skipped`, `failed`), the file currently being OCR'd, and recent per-file results. `cancel_batch` stops a job cleanly between files.
+
+Notes:
+
+- Jobs live in server memory. If the MCP client (and thus the server) restarts, the job stops — files already OCR'd keep their text layer, no file is left half-written (OCRmyPDF replaces files atomically on success), and you can simply start the batch again: already-processed files are skipped.
+- `ocr_pdf` and `ocr_zotero_attachment` run synchronously. For a single normal-sized document they finish well within the timeout; a very large single PDF (hundreds of scanned pages) may exceed it — the client shows an error, but the OCR still completes in the background and the file gets its text layer.
 
 ## How it decides what to skip
 

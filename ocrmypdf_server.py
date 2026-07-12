@@ -28,13 +28,15 @@ import asyncio
 import json
 import os
 import sys
+import time
+import uuid
 from enum import Enum
 from pathlib import Path
 from typing import List, Optional
 
 import ocrmypdf
 import pikepdf
-from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.fastmcp import FastMCP
 from ocrmypdf.exceptions import ExitCodeException, MissingDependencyError, PriorOcrFoundError
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -374,6 +376,129 @@ class ZoteroAttachmentInput(BaseModel):
     response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
 
 
+class BatchStatusInput(BaseModel):
+    """Input for querying background batch jobs."""
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    job_id: Optional[str] = Field(
+        default=None,
+        description="The job id returned by batch_ocr_folder. Omit to list all jobs.",
+    )
+    tail: int = Field(
+        default=10,
+        description="How many of the most recent per-file results to include.",
+        ge=0, le=200,
+    )
+    response_format: ResponseFormat = Field(default=ResponseFormat.JSON)
+
+
+class CancelBatchInput(BaseModel):
+    """Input for cancelling a background batch job."""
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    job_id: str = Field(..., description="The job id to cancel.", min_length=1)
+    response_format: ResponseFormat = Field(default=ResponseFormat.MARKDOWN)
+
+
+# --------------------------------------------------------------------------- #
+# Background batch jobs
+#
+# MCP clients enforce a per-call timeout (Claude Desktop: ~60 s, not
+# configurable), so anything that may run longer is done as a background
+# job: batch_ocr_folder returns a job id immediately and the work continues
+# inside the server process; poll batch_status for progress.
+# --------------------------------------------------------------------------- #
+
+_JOBS: dict = {}          # job_id -> mutable job state dict
+_JOB_TASKS: set = set()   # strong refs so running tasks are not GC'd
+_FINISHED_JOBS_KEPT = 20
+
+
+def _job_snapshot(job: dict, tail: int) -> dict:
+    """A JSON-safe snapshot of a job's current state."""
+    snap = {
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "folder": job["folder"],
+        "dry_run": job["dry_run"],
+        "elapsed_seconds": round((job["finished"] or time.time()) - job["started"], 1),
+        "total_found": job["total_found"],
+        "scanned": job["scanned"],
+        "processed": job["processed"],
+        "skipped": job["skipped"],
+        "failed": job["failed"],
+        "remaining": job["remaining"],
+    }
+    if job["current"]:
+        snap["current_file"] = job["current"]
+    if job["error"]:
+        snap["error"] = job["error"]
+    if tail:
+        snap["last_files"] = job["files"][-tail:]
+    return snap
+
+
+def _prune_finished_jobs() -> None:
+    """Keep only the most recent finished jobs; running jobs are never pruned."""
+    finished = [j for j in _JOBS.values() if j["status"] != "running"]
+    finished.sort(key=lambda j: j["finished"] or 0)
+    for job in finished[:-_FINISHED_JOBS_KEPT] if len(finished) > _FINISHED_JOBS_KEPT else []:
+        _JOBS.pop(job["job_id"], None)
+
+
+async def _run_batch_job(job: dict, params: BatchOcrInput, folder: Path) -> None:
+    """The background worker behind batch_ocr_folder."""
+    try:
+        pdfs = await asyncio.to_thread(_iter_pdfs, folder, params.recursive)
+        job["total_found"] = len(pdfs)
+
+        for pdf in pdfs:
+            if job["cancel"]:
+                job["status"] = "cancelled"
+                break
+            job["scanned"] += 1
+            job["current"] = str(pdf)
+
+            if params.skip_if_text and await asyncio.to_thread(_has_text_layer, pdf):
+                job["skipped"] += 1
+                job["files"].append({"input": str(pdf), "status": "skipped",
+                                     "detail": "already has text"})
+                continue
+
+            # This file needs OCR. Honor the limit on files actually processed.
+            if params.limit is not None and job["processed"] >= params.limit:
+                job["remaining"] += 1
+                continue
+
+            if params.dry_run:
+                job["processed"] += 1
+                job["files"].append({"input": str(pdf), "status": "would ocr",
+                                     "detail": "dry run"})
+                continue
+
+            out = pdf if params.in_place else pdf.with_suffix(".ocr.pdf")
+            outcome = await _ocr_file(
+                pdf, out,
+                language=params.language, force=False,
+                deskew=params.deskew, rotate=params.rotate, optimize=params.optimize,
+            )
+            job["files"].append(outcome)
+            if outcome["status"] == "ocr'd":
+                job["processed"] += 1
+            elif outcome["status"] == "skipped":
+                job["skipped"] += 1
+            else:
+                job["failed"] += 1
+        else:
+            job["status"] = "completed"
+    except Exception as e:
+        job["status"] = "failed"
+        job["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        job["current"] = None
+        job["finished"] = time.time()
+
+
 # --------------------------------------------------------------------------- #
 # Tools
 # --------------------------------------------------------------------------- #
@@ -479,73 +604,133 @@ async def ocr_pdf(params: OcrPdfInput) -> str:
         "openWorldHint": False,
     },
 )
-async def batch_ocr_folder(params: BatchOcrInput, ctx: Context) -> str:
-    """OCR every PDF under a folder, skipping those that already have text.
+async def batch_ocr_folder(params: BatchOcrInput) -> str:
+    """Start a background batch job that OCRs every PDF under a folder.
 
-    Tailored for bulk-processing a Zotero storage tree. By default it skips
-    files that are already searchable and overwrites each scanned PDF in place.
+    Returns IMMEDIATELY with a job_id — the work continues inside the server
+    (a folder scan alone can take minutes on a large library, far beyond MCP
+    client timeouts). Poll `batch_status` with the job_id for progress and
+    per-file results; use `cancel_batch` to stop early.
 
-    Safe trial runs: set dry_run=true to see what would be processed without
-    touching anything, and/or set `limit` to cap how many files get OCR'd
-    (skipped files do not count against the limit).
+    By default the job skips files that are already searchable and overwrites
+    each scanned PDF in place. Safe trial runs: set dry_run=true to only
+    report what would be processed, and/or `limit` to cap how many files get
+    OCR'd (skipped files do not count against the limit).
 
-    Returns JSON with: folder, total_found, processed, skipped, failed,
-    remaining (files needing OCR but not processed due to limit), dry_run,
-    and a per-file list of {input, status, detail}.
+    Only one job per folder runs at a time; calling again while one is
+    running returns the existing job.
     """
     folder = _resolve(params.folder_path)
     if not folder.is_dir():
         return f"Error: folder not found: {folder}"
 
-    pdfs = await asyncio.to_thread(_iter_pdfs, folder, params.recursive)
-    total = len(pdfs)
+    for existing in _JOBS.values():
+        if existing["status"] == "running" and existing["folder"] == str(folder):
+            return _format(
+                {"message": "A batch job for this folder is already running; "
+                            "poll batch_status or cancel_batch it first.",
+                 **_job_snapshot(existing, tail=0)},
+                params.response_format,
+            )
 
-    processed, skipped, failed, remaining = 0, 0, 0, 0
-    details = []
-
-    for i, pdf in enumerate(pdfs, start=1):
-        await ctx.report_progress(i / total, f"{pdf.name} ({i}/{total})")
-
-        if params.skip_if_text and await asyncio.to_thread(_has_text_layer, pdf):
-            skipped += 1
-            details.append({"input": str(pdf), "status": "skipped", "detail": "already has text"})
-            continue
-
-        # This file needs OCR. Honor the limit on files actually processed.
-        if params.limit is not None and processed >= params.limit:
-            remaining += 1
-            continue
-
-        if params.dry_run:
-            processed += 1
-            details.append({"input": str(pdf), "status": "would ocr", "detail": "dry run"})
-            continue
-
-        out = pdf if params.in_place else pdf.with_suffix(".ocr.pdf")
-        outcome = await _ocr_file(
-            pdf, out,
-            language=params.language, force=False,
-            deskew=params.deskew, rotate=params.rotate, optimize=params.optimize,
-        )
-        details.append(outcome)
-        if outcome["status"] == "ocr'd":
-            processed += 1
-        elif outcome["status"] == "skipped":
-            skipped += 1
-        else:
-            failed += 1
-
-    summary = {
+    _prune_finished_jobs()
+    job = {
+        "job_id": uuid.uuid4().hex[:8],
+        "status": "running",
         "folder": str(folder),
-        "total_found": total,
-        "processed": processed,
-        "skipped": skipped,
-        "failed": failed,
-        "remaining": remaining,
         "dry_run": params.dry_run,
-        "files": details,
+        "started": time.time(),
+        "finished": None,
+        "cancel": False,
+        "current": None,
+        "total_found": None,
+        "scanned": 0,
+        "processed": 0,
+        "skipped": 0,
+        "failed": 0,
+        "remaining": 0,
+        "files": [],
+        "error": None,
     }
-    return _format(summary, params.response_format)
+    _JOBS[job["job_id"]] = job
+
+    task = asyncio.create_task(_run_batch_job(job, params, folder))
+    _JOB_TASKS.add(task)
+    task.add_done_callback(_JOB_TASKS.discard)
+
+    return _format(
+        {"job_id": job["job_id"], "status": "running", "folder": str(folder),
+         "dry_run": params.dry_run,
+         "message": "Batch job started in the background. Poll batch_status "
+                    "with this job_id to follow progress."},
+        params.response_format,
+    )
+
+
+@mcp.tool(
+    name="batch_status",
+    annotations={
+        "title": "Check background batch job progress",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def batch_status(params: BatchStatusInput) -> str:
+    """Report progress of background batch OCR jobs started by batch_ocr_folder.
+
+    With a job_id: returns that job's status ('running' | 'completed' |
+    'cancelled' | 'failed'), counters (total_found, scanned, processed,
+    skipped, failed, remaining), the file currently being OCR'd, and the
+    last `tail` per-file results.
+
+    Without a job_id: lists a summary of all known jobs.
+
+    Jobs live in server memory: they are lost if the MCP client restarts
+    (the job stops; already-OCR'd files keep their text layer).
+    """
+    if params.job_id:
+        job = _JOBS.get(params.job_id)
+        if job is None:
+            known = ", ".join(_JOBS) or "none"
+            return f"Error: no job with id '{params.job_id}'. Known jobs: {known}."
+        return _format(_job_snapshot(job, params.tail), params.response_format)
+
+    jobs = [_job_snapshot(j, tail=0) for j in _JOBS.values()]
+    return _format({"jobs": jobs or "no batch jobs have run yet"}, params.response_format)
+
+
+@mcp.tool(
+    name="cancel_batch",
+    annotations={
+        "title": "Cancel a background batch job",
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": False,
+    },
+)
+async def cancel_batch(params: CancelBatchInput) -> str:
+    """Request cancellation of a running batch job.
+
+    The job stops before the next file; the file currently being OCR'd is
+    finished first so it is never left half-written. Files already processed
+    keep their new text layer.
+    """
+    job = _JOBS.get(params.job_id)
+    if job is None:
+        known = ", ".join(_JOBS) or "none"
+        return f"Error: no job with id '{params.job_id}'. Known jobs: {known}."
+    if job["status"] != "running":
+        return _format(_job_snapshot(job, tail=0), params.response_format)
+
+    job["cancel"] = True
+    return _format(
+        {"message": "Cancellation requested; the current file will finish first.",
+         **_job_snapshot(job, tail=0)},
+        params.response_format,
+    )
 
 
 @mcp.tool(
