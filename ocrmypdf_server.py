@@ -55,6 +55,11 @@ _BUILTIN_DEFAULTS = {
 # to count as "has a text layer". Guards against stray stamps/watermarks.
 _MIN_TEXT_OPERATORS = 16
 
+# Tesseract config file that disables the built-in wordlists (system dawg,
+# frequent-words dawg). load_system_dawg/load_freq_dawg are init-only
+# variables, so they must go through a config file, not -c on a running API.
+_NODICT_CONFIG = _SCRIPT_DIR / "nodict.cfg"
+
 
 def _log(msg: str) -> None:
     """Log to stderr. NEVER print to stdout: stdio MCP uses it for JSON-RPC."""
@@ -196,6 +201,7 @@ def _run_ocr_sync(
     deskew: bool,
     rotate: bool,
     optimize: int,
+    no_dict: bool,
 ) -> dict:
     """Run OCRmyPDF synchronously on one file. Call via asyncio.to_thread."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -209,6 +215,8 @@ def _run_ocr_sync(
         output_type="pdf",
         progress_bar=False,
     )
+    if no_dict:
+        kwargs["tesseract_config"] = [str(_NODICT_CONFIG)]
     if force:
         kwargs["force_ocr"] = True
     elif deskew or rotate:
@@ -231,7 +239,8 @@ def _run_ocr_sync(
 
 
 async def _ocr_file(pdf: Path, out: Path, *, language: str, force: bool,
-                    deskew: bool = False, rotate: bool = False, optimize: int = 0) -> dict:
+                    deskew: bool = False, rotate: bool = False, optimize: int = 0,
+                    no_dict: bool = False) -> dict:
     """OCR one file off the event loop; return a uniform status dict.
 
     Shared by ocr_pdf, batch_ocr_folder, and ocr_zotero_attachment so the
@@ -242,6 +251,7 @@ async def _ocr_file(pdf: Path, out: Path, *, language: str, force: bool,
             _run_ocr_sync,
             input_path=pdf, output_path=out, language=language,
             force=force, deskew=deskew, rotate=rotate, optimize=optimize,
+            no_dict=no_dict,
         )
         return {"input": str(pdf), "status": "ocr'd", "detail": info["output"],
                 "size_bytes": info["size_bytes"]}
@@ -307,6 +317,12 @@ class OcrPdfInput(BaseModel):
                     "1+ transcodes/recompresses images.",
         ge=0, le=3,
     )
+    no_dict: bool = Field(
+        default=False,
+        description="Disable Tesseract's built-in wordlists (load_system_dawg=0, "
+                    "load_freq_dawg=0). Use for archaic orthography so OCR is not "
+                    "'corrected' toward a modern-language dictionary.",
+    )
     dry_run: bool = Field(
         default=False,
         description="If True, only report whether the file WOULD be OCR'd or skipped; modify nothing.",
@@ -348,6 +364,10 @@ class BatchOcrInput(BaseModel):
         description="Optimization level 0-3. 0 keeps image streams untouched.",
         ge=0, le=3,
     )
+    no_dict: bool = Field(
+        default=False,
+        description="Disable Tesseract's built-in wordlists (for archaic orthography).",
+    )
     limit: Optional[int] = Field(
         default=None,
         description="OCR at most this many files that actually need it (trial runs). "
@@ -369,6 +389,10 @@ class ZoteroAttachmentInput(BaseModel):
     )
     language: str = Field(default=DEFAULT_LANG, description="Tesseract language code(s), '+'-joined.")
     force: bool = Field(default=False, description="Re-OCR even if text exists.")
+    no_dict: bool = Field(
+        default=False,
+        description="Disable Tesseract's built-in wordlists (for archaic orthography).",
+    )
     dry_run: bool = Field(
         default=False,
         description="If True, only report which PDFs WOULD be OCR'd or skipped; modify nothing.",
@@ -481,6 +505,7 @@ async def _run_batch_job(job: dict, params: BatchOcrInput, folder: Path) -> None
                 pdf, out,
                 language=params.language, force=False,
                 deskew=params.deskew, rotate=params.rotate, optimize=params.optimize,
+                no_dict=params.no_dict,
             )
             job["files"].append(outcome)
             if outcome["status"] == "ocr'd":
@@ -588,6 +613,7 @@ async def ocr_pdf(params: OcrPdfInput) -> str:
         input_path, output_path,
         language=params.language, force=params.force,
         deskew=params.deskew, rotate=params.rotate, optimize=params.optimize,
+        no_dict=params.no_dict,
     )
     if outcome["status"] == "skipped":
         outcome["detail"] += " — pass force=true to re-OCR anyway"
@@ -777,7 +803,8 @@ async def ocr_zotero_attachment(params: ZoteroAttachmentInput) -> str:
         if params.dry_run:
             results.append({"input": str(pdf), "status": "would ocr", "detail": "dry run"})
             continue
-        results.append(await _ocr_file(pdf, pdf, language=params.language, force=params.force))
+        results.append(await _ocr_file(pdf, pdf, language=params.language,
+                                       force=params.force, no_dict=params.no_dict))
 
     result = {"item_key": params.item_key, "folder": str(item_dir),
               "dry_run": params.dry_run, "results": results}

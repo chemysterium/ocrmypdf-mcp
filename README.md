@@ -47,6 +47,8 @@ All tools follow the same rule: **a PDF that already has a text layer is never t
 
 Note: Tesseract cannot auto-detect document language — it only detects script/orientation. Set `ocr_default_lang` to a `+`-joined list matching your library (e.g. `eng+ces`), and pass `language` explicitly per call for outliers (e.g. `jpn+jpn_vert`). Keep the list short: every extra language slows OCR and increases misreads.
 
+For documents in **archaic orthography** (old Czech with *w/g/au* spellings, Fraktur-era texts, …), pass `no_dict: true` to the OCR tools. It disables Tesseract's built-in wordlists (`load_system_dawg=0`, `load_freq_dawg=0` via the bundled `nodict.cfg`), so historical spellings are not "corrected" toward the modern-language dictionary.
+
 Tested with Python 3.12, OCRmyPDF 16.x, Tesseract 5.4, Ghostscript 10.x on Windows 11.
 
 ## Installation
